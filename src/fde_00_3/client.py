@@ -10,6 +10,7 @@ import random
 import time
 from typing import Any, Callable, Optional
 
+from dotenv import load_dotenv
 import httpx
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, field_validator
 
@@ -89,7 +90,12 @@ class ApiClientConfig(BaseModel):
 
     @classmethod
     def from_env(cls, environ: Optional[dict[str, str]] = None) -> ApiClientConfig:
-        env = environ if environ is not None else dict(os.environ)
+        if environ is None:
+            load_dotenv(override=False)
+            env = dict(os.environ)
+        else:
+            env = environ
+
         return cls(
             base_url=env.get("API_BASE_URL", "https://api.example.com/v1"),
             api_token=env.get("API_TOKEN", ""),
@@ -148,18 +154,13 @@ class ResilientApiClient:
         self,
         path: str,
         params: Optional[dict[str, Any]] = None,
-        idempotency_key: Optional[str] = None,
     ) -> dict[str, Any]:
-        headers: dict[str, str] = {}
-        if idempotency_key:
-            headers["Idempotency-Key"] = idempotency_key
-
-        total_attempts = 1 + self.config.max_retries
         last_error: Optional[Exception] = None
+        total_attempts = 1 + self.config.max_retries
 
         for attempt in range(total_attempts):
             try:
-                response = self._client.get(path, params=params, headers=headers)
+                response = self._client.get(path, params=params)
             except (httpx.TimeoutException, httpx.NetworkError) as exc:
                 last_error = exc
                 if attempt >= self.config.max_retries:
