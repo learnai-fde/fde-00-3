@@ -1,7 +1,9 @@
-"""HTTP API client with bearer auth, timeouts, exponential backoff, and rate-limit handling."""
+"""HTTP API client with bearer auth, timeouts, bounded backoff, and rate-limit handling."""
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import logging
 import os
 import random
@@ -9,7 +11,7 @@ import time
 from typing import Any, Callable, Optional
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, field_validator
 
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 
@@ -42,16 +44,48 @@ class RateLimitError(ApiError):
     """Raised when rate-limit retries are exhausted."""
 
 
+def _parse_retry_after_seconds(raw_value: str) -> Optional[float]:
+    """Parse Retry-After as either non-negative seconds or an HTTP-date."""
+    cleaned = raw_value.strip()
+    if not cleaned:
+        return None
+
+    try:
+        seconds = float(cleaned)
+        if seconds >= 0.0:
+            return seconds
+        return None
+    except ValueError:
+        pass
+
+    try:
+        dt = parsedate_to_datetime(cleaned)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        delta = (dt - datetime.now(timezone.utc)).total_seconds()
+        return max(0.0, delta)
+    except (TypeError, ValueError):
+        return None
+
+
 class ApiClientConfig(BaseModel):
     """Validated settings for ResilientApiClient."""
 
-    model_config = ConfigDict(str_strip_whitespace=True)
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
 
-    base_url: str = Field(default="https://api.example.com/v1", min_length=1)
+    base_url: AnyHttpUrl = Field(default="https://api.example.com/v1")
     api_token: str = Field(..., min_length=1)
     timeout_seconds: float = Field(default=10.0, gt=0.0, le=120.0)
     max_retries: int = Field(default=3, ge=0, le=10)
     base_backoff_seconds: float = Field(default=0.5, ge=0.0, le=30.0)
+    max_retry_delay_seconds: float = Field(default=30.0, ge=0.0, le=300.0)
+
+    @field_validator("base_url")
+    @classmethod
+    def ensure_http_scheme(cls, value: AnyHttpUrl) -> AnyHttpUrl:
+        if value.scheme not in ("http", "https"):
+            raise ValueError("base_url must use http or https")
+        return value
 
     @classmethod
     def from_env(cls, environ: Optional[dict[str, str]] = None) -> ApiClientConfig:
@@ -61,6 +95,8 @@ class ApiClientConfig(BaseModel):
             api_token=env.get("API_TOKEN", ""),
             timeout_seconds=float(env.get("API_TIMEOUT_SECONDS", 10.0)),
             max_retries=int(env.get("MAX_RETRIES", 3)),
+            base_backoff_seconds=float(env.get("BASE_BACKOFF_SECONDS", 0.5)),
+            max_retry_delay_seconds=float(env.get("MAX_RETRY_DELAY_SECONDS", 30.0)),
         )
 
 
@@ -76,8 +112,9 @@ class ResilientApiClient:
         self.config = config
         self._sleep = sleep_fn
         self._logger = get_logger()
+        normalized_base = str(config.base_url).rstrip("/")
         self._client = httpx.Client(
-            base_url=config.base_url,
+            base_url=normalized_base,
             timeout=config.timeout_seconds,
             headers={
                 "Authorization": f"Bearer {config.api_token}",
@@ -97,18 +134,15 @@ class ResilientApiClient:
 
     def _compute_delay(self, attempt: int, response: Optional[httpx.Response]) -> float:
         if response is not None:
-            retry_after = response.headers.get("Retry-After")
-            if retry_after is not None:
-                try:
-                    parsed = float(retry_after)
-                    if parsed >= 0:
-                        return parsed
-                except ValueError:
-                    pass
+            retry_after_header = response.headers.get("Retry-After")
+            if retry_after_header is not None:
+                parsed_delay = _parse_retry_after_seconds(retry_after_header)
+                if parsed_delay is not None:
+                    return min(parsed_delay, self.config.max_retry_delay_seconds)
 
         exp = self.config.base_backoff_seconds * (2 ** attempt)
         jitter = random.uniform(0.0, self.config.base_backoff_seconds)
-        return exp + jitter
+        return min(exp + jitter, self.config.max_retry_delay_seconds)
 
     def get_json(
         self,
@@ -120,21 +154,24 @@ class ResilientApiClient:
         if idempotency_key:
             headers["Idempotency-Key"] = idempotency_key
 
+        total_attempts = 1 + self.config.max_retries
         last_error: Optional[Exception] = None
 
-        for attempt in range(self.config.max_retries + 1):
+        for attempt in range(total_attempts):
             try:
                 response = self._client.get(path, params=params, headers=headers)
             except (httpx.TimeoutException, httpx.NetworkError) as exc:
                 last_error = exc
                 if attempt >= self.config.max_retries:
-                    raise ApiError(f"Network/timeout error after retries: {exc}") from exc
+                    raise ApiError(
+                        f"Network/timeout error after {total_attempts} attempts: {exc}"
+                    ) from exc
                 delay = self._compute_delay(attempt, None)
                 self._logger.warning(
                     "Transient transport error on %s (attempt %d/%d); retrying in %.2fs",
                     path,
                     attempt + 1,
-                    self.config.max_retries + 1,
+                    total_attempts,
                     delay,
                 )
                 self._sleep(delay)
@@ -150,11 +187,11 @@ class ResilientApiClient:
                 if attempt >= self.config.max_retries:
                     if response.status_code == 429:
                         raise RateLimitError(
-                            "Rate limit exceeded after max retries",
+                            f"Rate limit exceeded after {total_attempts} attempts",
                             status_code=429,
                         )
                     raise ApiError(
-                        f"Upstream error HTTP {response.status_code} after max retries",
+                        f"Upstream error HTTP {response.status_code} after {total_attempts} attempts",
                         status_code=response.status_code,
                     )
                 delay = self._compute_delay(attempt, response)
@@ -163,7 +200,7 @@ class ResilientApiClient:
                     response.status_code,
                     path,
                     attempt + 1,
-                    self.config.max_retries + 1,
+                    total_attempts,
                     delay,
                 )
                 self._sleep(delay)
